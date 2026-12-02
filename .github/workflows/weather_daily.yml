@@ -1,0 +1,60 @@
+name: Weather Daily + Hourly Harvester (전사 운영용)
+
+# 전사 일별 기상(실황 + 최근 보충 + 7일 예보)과 법인별 시간별 기상을 Open-Meteo 에서 수집한다.
+#   부하 피크(장기 · D+1) · 일 사용량(D+1) · 실시간(15분~H+1) 예측의 외생요인.
+#   월별(weather.yml) · WA 시간별(weather_hourly.yml)은 그대로 두고, 그 뒤에 돈다.
+# 산출: data/weather_daily.csv · data/weather_daily_forecast.csv · data/weather_hourly_<법인>.csv · data/weather_hourly_fc.csv
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: '일별 수집 시작일(처음 받을 때만 쓰임)'
+        default: '2019-01-01'
+      plants:
+        description: '일별 대상 법인(쉼표) 또는 all'
+        default: 'all'
+      hourly_plants:
+        description: '시간별 대상 법인(쉼표) — WA 는 기존 워크플로가 맡는다'
+        default: 'GM2,HD,HG,MIH,MIL,GM1'
+      full:
+        description: '일별을 처음부터 다시 받기(true/false)'
+        default: 'false'
+  schedule:
+    - cron: '40 20 * * *'   # 매일 20:40 UTC(= 05:40 KST) — 월별 · WA 시간별 수집 직후
+    - cron: '40 8 * * *'    # 매일 08:40 UTC(= 17:40 KST) — 예보 한 번 더 갱신
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weather-ops
+  cancel-in-progress: false
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install -r requirements.txt
+      - name: Daily (all plants)
+        run: python fetch_weather_daily.py --start "${{ github.event.inputs.start || '2019-01-01' }}" --plants "${{ github.event.inputs.plants || 'all' }}" ${{ github.event.inputs.full == 'true' && '--full' || '' }}
+      - name: Hourly (expansion plants) + forecast
+        run: python fetch_weather_hourly_all.py --plants "${{ github.event.inputs.hourly_plants || 'GM2,HD,HG,MIH,MIL,GM1' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weather-ops-csv
+          path: |
+            data/weather_daily.csv
+            data/weather_daily_forecast.csv
+            data/weather_hourly_fc.csv
+      - name: Commit weather data
+        run: |
+          git config user.name  "weather-bot"
+          git config user.email "weather-bot@users.noreply.github.com"
+          git add data/weather_daily.csv data/weather_daily_forecast.csv data/weather_hourly_*.csv
+          git commit -m "chore: update daily/hourly weather $(date -u +%F)" || echo "no change"
+          git pull --rebase || echo "rebase skipped"
+          git push || echo "push skipped"
